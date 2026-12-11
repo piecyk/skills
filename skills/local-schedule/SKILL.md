@@ -26,6 +26,7 @@ Before the first install, use the copy in this skill's folder.
 | Command | What it does |
 | --- | --- |
 | (no command) | Dashboard: scheduler state, each task's schedule in words and next run, the last run of each task that is on (status, summary), and the tasks that are off. Use it to answer "how are my scheduled tasks doing". |
+| `version` | Print the cct version. Compare it with the plugin version to see if the installed copy is current; if not, run `install` again. |
 | `install` | Copy cct to `~/.claude/cct/`, load the launchd tick. Run it again after a Node, Claude, or PATH change, and after a plugin update. |
 | `uninstall` | Unload the tick. Tasks and runs stay. |
 | `status` | Is the tick loaded, last tick time, running tasks. |

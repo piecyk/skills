@@ -24,6 +24,8 @@ const DESKTOP_SESSIONS_DIR = path.join(HOME, 'Library', 'Application Support', '
 const LABEL = 'local.cct.scheduler';
 const PLIST = path.join(HOME, 'Library', 'LaunchAgents', `${LABEL}.plist`);
 const SELF = fileURLToPath(import.meta.url);
+// Keep in step with .claude-plugin/plugin.json (a test checks it).
+export const VERSION = '0.3.1';
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -547,7 +549,7 @@ function cmdDashboard() {
   if (!schedulerLoaded()) state = red('scheduler NOT running (run cct install)');
   else if (!tick || now - tick > 3 * MINUTE) state = yellow(`scheduler loaded, but last check ${tick ? fmtWhen(tick, now) : 'never'}`);
   else state = `scheduler running ${gray(`(checked ${clock(new Date(tick).getHours(), new Date(tick).getMinutes())})`)}`;
-  console.log(`${bold('Scheduled tasks')} · ${state}\n`);
+  console.log(`${bold('Scheduled tasks')} ${gray(`cct ${VERSION}`)} · ${state}\n`);
 
   const on = tasks.filter((t) => t.enabled);
   const off = tasks.filter((t) => !t.enabled);
@@ -731,6 +733,7 @@ function cmdStatus() {
 const HELP = `cct: local scheduled Claude Code tasks (claude --bg from launchd)
 
   cct                              dashboard: schedules, next run, last run
+  cct version                      print the cct version
   cct install                      copy cct to ${CCT_HOME} and load the launchd tick
   cct uninstall                    unload the tick (tasks and runs stay)
   cct status                       is the tick loaded, last tick, running tasks
@@ -776,6 +779,7 @@ function main(argv) {
     case 'open': need(1); return cmdOpen(rest[0], rest[1]);
     case 'import': return cmdImport();
     case undefined: return cmdDashboard();
+    case 'version': case '--version': case '-v': return console.log(`cct ${VERSION}`);
     case 'help': case '--help': case '-h': return console.log(HELP);
     default: throw new Error(`unknown command "${cmd}" (see: cct help)`);
   }

@@ -9,12 +9,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseCron, cronMatches, latestSlot, nextSlot, jitterMs, describeCron } from './cct.mjs';
+import { parseCron, cronMatches, latestSlot, nextSlot, jitterMs, describeCron, VERSION } from './cct.mjs';
 
 const CCT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cct.mjs');
 const DAY = 86_400_000;
 const at = (s) => new Date(s).getTime();
 const matches = (expr, local) => cronMatches(parseCron(expr), new Date(local));
+
+test('VERSION matches the plugin version', () => {
+  const plugin = JSON.parse(fs.readFileSync(new URL('../../.claude-plugin/plugin.json', import.meta.url), 'utf8'));
+  assert.equal(VERSION, plugin.version);
+});
 
 describe('cron', () => {
   test('ranges, steps, lists and day names', () => {
@@ -279,7 +284,9 @@ describe('cli', () => {
     write('busy-task', { bgId: sb.sessions()[0].id, status: 'running' });
 
     const out = sb.ok();
-    assert.match(out, /^Scheduled tasks · /);
+    assert.match(out, new RegExp(`^Scheduled tasks cct ${VERSION} · `));
+    assert.equal(sb.ok('version').trim(), `cct ${VERSION}`);
+    assert.equal(sb.ok('--version').trim(), `cct ${VERSION}`);
     assert.match(out, /done-task\s+daily at 9:00\s+(today|tomorrow) ~9:00/);
     assert.match(out, /✓ today \d+:\d\d\s+all good\s+aaaa0001/);
     assert.match(out, /● today \d+:\d\d\s+running · cct open busy-task/);
