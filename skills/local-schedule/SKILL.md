@@ -31,7 +31,7 @@ Before the first install, use the copy in this skill's folder.
 | `status` | Is the tick loaded, last tick time, running tasks. |
 | `list` | Tasks with cron, next run, and last run. |
 | `add <id> --cron "<expr>" [--prompt "<text>" \| --prompt-file <f>] [--cwd <dir>] [--mode auto] [--model <m>] [--name "<n>"] [--no-jitter] [--disabled]` | Add a task. The default prompt file is `~/.claude/scheduled-tasks/<id>/SKILL.md`, the same place Desktop uses. |
-| `set <id> [options of add]` | Change a task. A new cron does not back-fill old slots. |
+| `set <id> [options of add]` | Change a task. A new cron does not back-fill old slots. Not `--prompt` (edit the prompt file) or `--disabled` (use `disable`). |
 | `enable <id>`, `disable <id>` | Switch a task on or off. Switching on does not back-fill slots. |
 | `rm <id>` | Remove a task. The prompt file and run history stay. |
 | `run <id>` | Run now as a background session. |
