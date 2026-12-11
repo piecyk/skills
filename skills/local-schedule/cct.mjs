@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// cct: local scheduled Claude Code tasks, run with `claude -p` from one launchd job.
+// cct: local scheduled Claude Code tasks, started as `claude --bg` sessions from one launchd job.
 // Same model as Claude Desktop's local scheduled tasks: a tick every 60 s checks each
 // enabled task's cron, catches up one missed slot (7 days back at most), adds a small
-// jitter, and starts the run detached. No dependencies.
+// jitter, and starts the run. Runs show in `claude agents`. No dependencies.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HOME = os.homedir();
@@ -177,38 +177,70 @@ function getTask(tasks, id) {
 }
 
 // ---------- runs ----------
+// Each run is a Claude Code background session (`claude --bg`), so it shows in `claude agents`
+// next to the other sessions and opens with `claude attach`. cct keeps one meta.json per run.
+
+const JOBS_DIR = path.join(HOME, '.claude', 'jobs');
+const KEEP_IN_AGENTS = 5;
+const FINAL = new Set(['completed', 'failed', 'gone']);
 
 const taskRunsDir = (id) => path.join(RUNS_DIR, id);
-const currentFile = (id) => path.join(taskRunsDir(id), 'current.json');
+const runStamp = (ms) => new Date(ms).toISOString().replace(/[:.]/g, '-');
+const metaFile = (id, runId) => path.join(taskRunsDir(id), runId, 'meta.json');
 
-function isAlive(pid) {
+function listRuns(id) {
+  const dir = taskRunsDir(id);
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .sort()
+    .reverse()
+    .flatMap((runId) => {
+      const meta = readJson(metaFile(id, runId), null);
+      return meta ? [meta] : [];
+    });
+}
+
+// Background sessions by short id, or null when `claude agents` cannot be read.
+function agentSessions() {
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e.code === 'EPERM';
+    const out = execFileSync('claude', ['agents', '--json', '--all'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 30_000,
+    });
+    return new Map(JSON.parse(out).flatMap((a) => (a.id ? [[a.id, a]] : [])));
+  } catch {
+    return null;
   }
 }
 
-function runningRun(id) {
-  const current = readJson(currentFile(id), null);
-  return current && isAlive(current.pid) ? current : null;
+// The summary line the agents view shows. Best effort: the file belongs to Claude Code.
+function jobSummary(bgId) {
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(JOBS_DIR, bgId, 'state.json'), 'utf8'));
+    return { summary: state.detail, result: typeof state.output?.result === 'string' ? state.output.result : undefined };
+  } catch {
+    return {};
+  }
 }
 
-const runStamp = (ms) => new Date(ms).toISOString().replace(/[:.]/g, '-');
-
-function startRun(task, slot, now) {
-  const runId = runStamp(now);
-  fs.mkdirSync(path.join(taskRunsDir(task.id), runId), { recursive: true });
-  const child = spawn(process.execPath, [SELF, 'exec', task.id, runId, String(slot ?? '')], {
-    detached: true,
-    stdio: 'ignore',
-  });
-  child.unref();
-  writeJson(currentFile(task.id), { pid: child.pid, runId });
-  log(`start ${task.id} run=${runId} slot=${slot ? new Date(slot).toISOString() : 'manual'} pid=${child.pid}`);
-  return runId;
+// Current status of a run, from the agents list. A final status never changes.
+function resolveRun(meta, agents) {
+  if (FINAL.has(meta.status) || !meta.bgId || agents === null) return meta;
+  const session = agents.get(meta.bgId);
+  if (!session) return { ...meta, status: 'gone' };
+  const sessionId = session.sessionId ?? meta.sessionId;
+  if (session.state === 'working') return { ...meta, sessionId, status: 'running' };
+  if (session.state === 'done') return { ...meta, sessionId, status: 'completed', endedAt: new Date().toISOString(), ...jobSummary(meta.bgId) };
+  if (['failed', 'error', 'stopped', 'killed'].includes(session.state)) {
+    return { ...meta, sessionId, status: 'failed', endedAt: new Date().toISOString(), ...jobSummary(meta.bgId) };
+  }
+  // For example a session that waits for an answer: still open, so not final.
+  return { ...meta, sessionId, status: session.state ?? session.status ?? 'unknown' };
 }
+
+const isActive = (meta) => !FINAL.has(meta.status);
 
 function readPrompt(file) {
   const text = fs.readFileSync(file, 'utf8');
@@ -224,81 +256,63 @@ function notify(title, message) {
   }
 }
 
-function lastResultEvent(outputFile) {
-  const lines = fs.existsSync(outputFile) ? fs.readFileSync(outputFile, 'utf8').trim().split('\n') : [];
-  for (let i = lines.length - 1; i >= 0; i--) {
-    try {
-      const event = JSON.parse(lines[i]);
-      if (event.type === 'result') return event;
-    } catch {
-      // Skip a partial line.
-    }
-  }
-  return null;
-}
-
-// Runs in the detached child: one `claude -p` session for one task run.
-function execRun(id, runId, slotArg) {
-  const task = getTask(loadTasks(), id);
-  const dir = path.join(taskRunsDir(id), runId);
-  const metaFile = path.join(dir, 'meta.json');
-  const outputFile = path.join(dir, 'output.jsonl');
-  const sessionId = crypto.randomUUID();
-  const startedAt = Date.now();
+function startRun(task, slot, now) {
+  const runId = runStamp(now);
+  const name = `${task.name ?? task.id} ${fmtTime(now)}`;
   const meta = {
     runId,
-    slot: slotArg ? new Date(Number(slotArg)).toISOString() : null,
-    startedAt: new Date(startedAt).toISOString(),
-    status: 'running',
-    sessionId,
+    slot: slot ? new Date(slot).toISOString() : null,
+    startedAt: new Date(now).toISOString(),
+    name,
     cwd: task.cwd,
-    pid: process.pid,
   };
-  writeJson(metaFile, meta);
-
-  let finished = false;
-  const finish = (status, extra) => {
-    if (finished) return;
-    finished = true;
-    const done = { ...meta, ...extra, status, endedAt: new Date().toISOString() };
-    writeJson(metaFile, done);
-    fs.rmSync(currentFile(id), { force: true });
-    log(`end ${id} run=${runId} status=${status}`);
-    notify(`cct: ${task.name ?? id} ${status}`, done.summary ?? done.error ?? '');
-  };
-
-  let prompt;
+  let output = '';
   try {
-    prompt = readPrompt(task.promptFile);
+    const args = [
+      '--bg',
+      '--name', name,
+      '--permission-mode', task.permissionMode ?? 'auto',
+      ...(task.model ? ['--model', task.model] : []),
+      '--',
+      readPrompt(task.promptFile),
+    ];
+    const r = spawnSync(task.claude ?? 'claude', args, { cwd: task.cwd, encoding: 'utf8', timeout: 60_000 });
+    output = `${r.stdout ?? ''}${r.stderr ?? ''}${r.error ? r.error.message : ''}`.trim();
   } catch (e) {
-    finish('failed', { error: `cannot read prompt: ${e.message}` });
-    return;
+    output = e.message;
   }
+  const bgId = /backgrounded\s+\S+\s+([0-9a-f]{6,})/.exec(output)?.[1];
+  const run = bgId ? { ...meta, bgId, status: 'running' } : { ...meta, status: 'failed', endedAt: meta.startedAt, error: output || 'claude --bg printed no session id' };
+  writeJson(metaFile(task.id, runId), run);
+  log(`start ${task.id} run=${runId} slot=${run.slot ?? 'manual'} ${bgId ? `bg=${bgId}` : `FAILED: ${run.error.split('\n')[0]}`}`);
+  if (!bgId) notify(`cct: ${task.name ?? task.id} failed to start`, run.error);
+  return run;
+}
 
-  const args = [
-    '-p',
-    '--permission-mode', task.permissionMode ?? 'auto',
-    '--output-format', 'stream-json',
-    '--verbose',
-    '--session-id', sessionId,
-    '--name', `${task.name ?? id} ${meta.startedAt.slice(0, 16).replace('T', ' ')}`,
-    ...(task.model ? ['--model', task.model] : []),
-  ];
-  const out = fs.openSync(outputFile, 'a');
-  const err = fs.openSync(path.join(dir, 'stderr.log'), 'a');
-  const child = spawn(task.claude ?? 'claude', args, { cwd: task.cwd, stdio: ['pipe', out, err] });
-  child.on('error', (e) => finish('failed', { error: e.message }));
-  child.on('close', (code) => {
-    const result = lastResultEvent(outputFile);
-    const ok = code === 0 && result && !result.is_error;
-    finish(ok ? 'completed' : 'failed', {
-      exitCode: code,
-      summary: typeof result?.result === 'string' ? result.result.slice(0, 2000) : undefined,
-      costUsd: result?.total_cost_usd,
-      durationMs: Date.now() - startedAt,
-    });
+// Saves new run states, tells the user about finished runs, and keeps the agents list short.
+function refreshRuns(task, agents) {
+  const runs = listRuns(task.id).map((meta) => {
+    const now = resolveRun(meta, agents);
+    if (now.status !== meta.status || now.sessionId !== meta.sessionId) {
+      writeJson(metaFile(task.id, meta.runId), now);
+      if (FINAL.has(now.status)) {
+        log(`end ${task.id} run=${now.runId} status=${now.status}`);
+        notify(`cct: ${task.name ?? task.id} ${now.status}`, now.summary ?? now.result ?? '');
+      }
+    }
+    return now;
   });
-  child.stdin.end(prompt);
+  for (const run of runs.slice(KEEP_IN_AGENTS)) {
+    if (!run.bgId || run.removedFromAgents || isActive(run)) continue;
+    try {
+      execFileSync('claude', ['rm', run.bgId], { stdio: 'ignore', timeout: 30_000 });
+    } catch {
+      // Already gone, or Claude Code says it is not safe yet; try again next tick.
+      if (agents?.has(run.bgId)) continue;
+    }
+    writeJson(metaFile(task.id, run.runId), { ...run, removedFromAgents: true });
+  }
+  return runs;
 }
 
 // ---------- tick ----------
@@ -308,7 +322,7 @@ function tick() {
   withLock(
     () => {
       const tasks = loadTasks();
-      let changed = false;
+      const due = [];
       for (const task of tasks.filter((t) => t.enabled)) {
         let cron;
         try {
@@ -319,17 +333,22 @@ function tick() {
         }
         const floor = Math.max(task.lastScheduledFor ?? task.createdAt, task.scanFloor ?? 0, now - LOOKBACK_MS);
         const slot = latestSlot(cron, floor, now);
-        if (slot === null || now < slot + jitterMs(task, cron, slot)) continue;
+        if (slot !== null && now >= slot + jitterMs(task, cron, slot)) due.push([task, slot]);
+      }
+      const needsAgents = due.length > 0 || tasks.some((t) => listRuns(t.id).some(isActive));
+      if (!needsAgents) return;
+      const agents = agentSessions();
+      const busy = new Set(tasks.filter((t) => refreshRuns(t, agents).some(isActive)).map((t) => t.id));
+      for (const [task, slot] of due) {
         task.lastScheduledFor = slot;
-        changed = true;
-        if (runningRun(task.id)) {
+        if (busy.has(task.id)) {
           log(`skip ${task.id} slot=${new Date(slot).toISOString()}: previous run still running`);
           continue;
         }
         startRun(task, slot, now);
         task.lastRunAt = now;
       }
-      if (changed) saveTasks(tasks);
+      if (due.length > 0) saveTasks(tasks);
     },
     { waitMs: 0 },
   );
@@ -344,7 +363,7 @@ function parseOptions(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) rest.push(arg);
-    else if (['--disabled', '--no-jitter', '--jitter', '--raw'].includes(arg)) opts[arg.slice(2)] = true;
+    else if (['--disabled', '--no-jitter', '--jitter'].includes(arg)) opts[arg.slice(2)] = true;
     else {
       if (i + 1 >= argv.length) throw new Error(`${arg} needs a value`);
       opts[arg.slice(2)] = argv[++i];
@@ -413,34 +432,21 @@ function cmdRemove(id) {
 
 function cmdRun(id) {
   const task = getTask(loadTasks(), id);
-  const running = runningRun(id);
-  if (running) throw new Error(`${id} is running (run ${running.runId})`);
-  const runId = startRun(task, null, Date.now());
-  console.log(`started ${id} run ${runId}\nfollow: cct log ${id} ${runId}`);
+  const agents = agentSessions();
+  const active = listRuns(id).map((r) => resolveRun(r, agents)).find(isActive);
+  if (active) throw new Error(`${id} is running (run ${active.runId}, claude attach ${active.bgId})`);
+  const run = startRun(task, null, Date.now());
+  if (run.status === 'failed') throw new Error(`could not start: ${run.error}`);
+  console.log(`started ${id} as background session ${run.bgId}\nopen: claude attach ${run.bgId}   (or cct open ${id})`);
 }
 
 const fmtTime = (ms) => (ms ? new Date(ms).toLocaleString('sv-SE').slice(0, 16) : '-');
-
-function listRuns(id) {
-  const dir = taskRunsDir(id);
-  if (!fs.existsSync(dir)) return [];
-  return fs
-    .readdirSync(dir)
-    .filter((name) => fs.existsSync(path.join(dir, name, 'meta.json')))
-    .sort()
-    .reverse()
-    .map((name) => {
-      const meta = readJson(path.join(dir, name, 'meta.json'), {});
-      // A run whose process died without writing its end state.
-      if (meta.status === 'running' && !isAlive(meta.pid)) meta.status = 'lost';
-      return meta;
-    });
-}
 
 function cmdList() {
   const tasks = loadTasks();
   if (tasks.length === 0) return console.log('no tasks (add one with cct add, or cct import)');
   const now = Date.now();
+  const agents = tasks.some((t) => listRuns(t.id).some(isActive)) ? agentSessions() : null;
   const rows = tasks.map((t) => {
     let next = '-';
     if (t.enabled) {
@@ -453,7 +459,8 @@ function cmdList() {
       }
     }
     const last = listRuns(t.id)[0];
-    return [t.id, t.enabled ? 'on' : 'off', t.cron, next, last ? `${last.status} ${last.startedAt.slice(0, 16)}` : '-'];
+    const lastRun = last ? resolveRun(last, agents) : null;
+    return [t.id, t.enabled ? 'on' : 'off', t.cron, next, lastRun ? `${lastRun.status} ${fmtTime(Date.parse(lastRun.startedAt))}` : '-'];
   });
   const head = ['ID', 'STATE', 'CRON', 'NEXT', 'LAST RUN'];
   const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
@@ -464,37 +471,40 @@ function cmdRuns(id, opts) {
   getTask(loadTasks(), id);
   const runs = listRuns(id).slice(0, Number(opts.n ?? 10));
   if (runs.length === 0) return console.log(`no runs for ${id}`);
-  for (const r of runs) {
-    const took = r.durationMs ? ` ${Math.round(r.durationMs / 60_000)}m` : '';
-    const cost = r.costUsd !== undefined ? ` $${r.costUsd.toFixed(2)}` : '';
-    const text = r.summary ?? r.error ?? (r.exitCode ? `exit code ${r.exitCode}, see cct log ${id} ${r.runId}` : '');
-    const first = text.split('\n').find((l) => l.trim()) ?? '';
-    console.log(`${r.runId}  ${r.status.padEnd(9)}${took}${cost}  ${first.slice(0, 100)}`);
+  const agents = runs.some(isActive) ? agentSessions() : null;
+  for (const r of runs.map((run) => resolveRun(run, agents))) {
+    const first = (r.summary ?? r.error ?? '').split('\n').find((l) => l.trim()) ?? '';
+    console.log(`${fmtTime(Date.parse(r.startedAt))}  ${(r.bgId ?? '-').padEnd(8)}  ${r.status.padEnd(9)}  ${first.slice(0, 100)}`);
   }
 }
 
-function cmdLog(id, runId, opts) {
-  const run = runId ? readJson(path.join(taskRunsDir(id), runId, 'meta.json'), null) : listRuns(id)[0];
-  if (!run) throw new Error(`no run ${runId ?? ''} for ${id}`);
-  const dir = path.join(taskRunsDir(id), run.runId);
-  if (opts.raw) return process.stdout.write(fs.readFileSync(path.join(dir, 'output.jsonl'), 'utf8'));
-  console.log(`run:     ${run.runId} (${run.status})`);
-  console.log(`started: ${run.startedAt}${run.endedAt ? `, ended: ${run.endedAt}` : ''}`);
-  console.log(`resume:  cd ${JSON.stringify(run.cwd)} && claude --resume ${run.sessionId}`);
-  console.log(`files:   ${dir}`);
-  if (run.error) console.log(`error:   ${run.error}`);
-  const stderr = path.join(dir, 'stderr.log');
-  if (fs.existsSync(stderr) && fs.statSync(stderr).size > 0) console.log(`\n--- stderr ---\n${fs.readFileSync(stderr, 'utf8').trim()}`);
-  const text = run.summary ?? lastResultEvent(path.join(dir, 'output.jsonl'))?.result;
-  if (text) console.log(`\n${text}`);
-  else if (run.status === 'running') console.log('\n(still running; cct log --raw shows the stream)');
+function findRun(id, ref) {
+  const runs = listRuns(id);
+  const run = ref ? runs.find((r) => r.runId === ref || r.bgId === ref) : runs[0];
+  if (!run) throw new Error(`no run ${ref ?? ''} for ${id}`);
+  return resolveRun(run, isActive(run) ? agentSessions() : null);
 }
 
-// Like clicking a run in Desktop's history: continue that run's session interactively.
-function cmdOpen(id, runId) {
-  const run = runId ? readJson(path.join(taskRunsDir(id), runId, 'meta.json'), null) : listRuns(id)[0];
-  if (!run) throw new Error(`no run ${runId ?? ''} for ${id}`);
-  const result = spawnSync('claude', ['--resume', run.sessionId], { cwd: run.cwd, stdio: 'inherit' });
+function cmdLog(id, ref) {
+  const run = findRun(id, ref);
+  console.log(`run:     ${run.name ?? run.runId} (${run.status})`);
+  console.log(`started: ${run.startedAt}${run.endedAt ? `, ended: ${run.endedAt}` : ''}`);
+  if (run.bgId) console.log(`session: ${run.bgId}${run.sessionId ? ` (${run.sessionId})` : ''}`);
+  if (run.error) console.log(`error:   ${run.error}`);
+  if (run.summary) console.log(`summary: ${run.summary}`);
+  if (run.result) console.log(`\n${run.result}`);
+  else if (run.bgId && !run.removedFromAgents) {
+    console.log('');
+    spawnSync('claude', ['logs', run.bgId], { stdio: 'inherit' });
+  }
+}
+
+// Like clicking a run in Desktop's history: open that run's session in this terminal.
+function cmdOpen(id, ref) {
+  const run = findRun(id, ref);
+  if (!run.bgId) throw new Error(`run ${run.runId} did not start: ${run.error}`);
+  const args = run.removedFromAgents && run.sessionId ? ['--resume', run.sessionId] : ['attach', run.bgId];
+  const result = spawnSync('claude', args, { cwd: run.cwd, stdio: 'inherit' });
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 0;
 }
@@ -601,11 +611,13 @@ function cmdStatus() {
   console.log(`scheduler: ${loaded ? 'loaded' : 'NOT loaded (run cct install)'}`);
   console.log(`last tick: ${lastTick}`);
   console.log(`data:      ${CCT_HOME}`);
-  const running = loadTasks().flatMap((t) => (runningRun(t.id) ? [t.id] : []));
+  const tasks = loadTasks();
+  const agents = tasks.some((t) => listRuns(t.id).some(isActive)) ? agentSessions() : null;
+  const running = tasks.flatMap((t) => (listRuns(t.id).some((r) => isActive(resolveRun(r, agents))) ? [t.id] : []));
   console.log(`running:   ${running.join(', ') || '-'}`);
 }
 
-const HELP = `cct: local scheduled Claude Code tasks (claude -p from launchd)
+const HELP = `cct: local scheduled Claude Code tasks (claude --bg from launchd)
 
   cct install                      copy cct to ${CCT_HOME} and load the launchd tick
   cct uninstall                    unload the tick (tasks and runs stay)
@@ -617,15 +629,17 @@ const HELP = `cct: local scheduled Claude Code tasks (claude -p from launchd)
   cct set <id> [same options as add]
   cct enable|disable <id>
   cct rm <id>
-  cct run <id>                     run now, detached
-  cct runs <id> [--n 10]           run history
-  cct log <id> [runId] [--raw]     result of a run (default: latest), resume command
-  cct open <id> [runId]            open the run's session (claude --resume) to continue it
+  cct run <id>                     run now as a background session
+  cct runs <id> [--n 10]           run history (runs also show in claude agents)
+  cct log <id> [run]               summary and output of a run (default: latest)
+  cct open <id> [run]              open the run's session in this terminal (claude attach)
   cct import                       copy Claude Desktop local tasks, all disabled
   cct tick                         one scheduler check (launchd runs this)
 
 Cron: 5 fields in local time (* , - / names), or @hourly @daily @weekly @monthly.
-Missed slots: one catch-up run, at most 7 days back. Jitter: up to 10 min.`;
+Missed slots: one catch-up run, at most 7 days back. Jitter: up to 10 min.
+The task folder must be trusted in Claude Code (claude --bg refuses other folders).
+[run] is a background session id from cct runs. claude agents keeps the last 5 runs of a task.`;
 
 function main(argv) {
   const [cmd, ...args] = argv;
@@ -635,7 +649,6 @@ function main(argv) {
   };
   switch (cmd) {
     case 'tick': return tick();
-    case 'exec': return execRun(rest[0], rest[1], rest[2]);
     case 'install': return cmdInstall();
     case 'uninstall': return cmdUninstall();
     case 'status': return cmdStatus();
@@ -647,7 +660,7 @@ function main(argv) {
     case 'rm': need(1); return cmdRemove(rest[0]);
     case 'run': need(1); return cmdRun(rest[0]);
     case 'runs': need(1); return cmdRuns(rest[0], opts);
-    case 'log': need(1); return cmdLog(rest[0], rest[1], opts);
+    case 'log': need(1); return cmdLog(rest[0], rest[1]);
     case 'open': need(1); return cmdOpen(rest[0], rest[1]);
     case 'import': return cmdImport();
     case undefined: case 'help': case '--help': case '-h': return console.log(HELP);
@@ -660,7 +673,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === SELF) {
     main(process.argv.slice(2));
   } catch (e) {
     if (process.argv[2] === 'tick' && e.message.startsWith('busy')) process.exit(0);
-    if (process.argv[2] === 'tick' || process.argv[2] === 'exec') log(`error in ${process.argv[2]}: ${e.message}`);
+    if (process.argv[2] === 'tick') log(`error in ${process.argv[2]}: ${e.message}`);
     console.error(`cct: ${e.message}`);
     process.exit(1);
   }
