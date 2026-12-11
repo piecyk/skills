@@ -442,22 +442,58 @@ function cmdRun(id) {
 
 const fmtTime = (ms) => (ms ? new Date(ms).toLocaleString('sv-SE').slice(0, 16) : '-');
 
+function nextRunText(task, now) {
+  try {
+    const slot = nextSlot(parseCron(task.cron), now, 31 * DAY);
+    return slot ? `~${fmtTime(slot)}` : '-';
+  } catch (e) {
+    return `bad cron: ${e.message}`;
+  }
+}
+
+function runLine(run) {
+  const text = run.summary ?? run.error ?? (isActive(run) && run.bgId ? `(claude attach ${run.bgId})` : '');
+  const first = text.split('\n').find((l) => l.trim()) ?? '';
+  return `${fmtTime(Date.parse(run.startedAt))}  ${(run.bgId ?? '-').padEnd(8)}  ${run.status.padEnd(9)}  ${first.slice(0, 100)}`;
+}
+
+function schedulerLoaded() {
+  try {
+    execFileSync('launchctl', ['print', `gui/${process.getuid()}/${LABEL}`], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const lastTickText = () => (fs.existsSync(LAST_TICK_FILE) ? fmtTime(Date.parse(fs.readFileSync(LAST_TICK_FILE, 'utf8').trim())) : 'never');
+
+// Plain `cct`: tasks that are on, with their next run and last 3 runs, on one screen.
+function cmdDashboard() {
+  const tasks = loadTasks();
+  if (tasks.length === 0) return console.log(`no tasks (add one with cct add, or cct import)\n\n${HELP}`);
+  const now = Date.now();
+  const agents = tasks.some((t) => listRuns(t.id).some(isActive)) ? agentSessions() : null;
+  console.log(`cct · scheduler ${schedulerLoaded() ? 'loaded' : 'NOT loaded (run cct install)'} · last tick ${lastTickText()}\n`);
+  for (const task of tasks.filter((t) => t.enabled)) {
+    console.log(`${task.id}  ${task.cron}  next ${nextRunText(task, now)}`);
+    const runs = listRuns(task.id).slice(0, 3).map((r) => resolveRun(r, agents));
+    if (runs.length === 0) console.log('  no runs yet');
+    for (const run of runs) console.log(`  ${runLine(run)}`);
+    console.log('');
+  }
+  const off = tasks.filter((t) => !t.enabled).map((t) => t.id);
+  if (off.length > 0) console.log(`off: ${off.join(', ')}\n`);
+  console.log('open a run: cct open <id> [run] · run now: cct run <id> · all runs: claude agents · help: cct help');
+}
+
 function cmdList() {
   const tasks = loadTasks();
   if (tasks.length === 0) return console.log('no tasks (add one with cct add, or cct import)');
   const now = Date.now();
   const agents = tasks.some((t) => listRuns(t.id).some(isActive)) ? agentSessions() : null;
   const rows = tasks.map((t) => {
-    let next = '-';
-    if (t.enabled) {
-      try {
-        const cron = parseCron(t.cron);
-        const slot = nextSlot(cron, now, 31 * DAY);
-        if (slot) next = `~${fmtTime(slot)}`;
-      } catch (e) {
-        next = `bad cron: ${e.message}`;
-      }
-    }
+    const next = t.enabled ? nextRunText(t, now) : '-';
     const last = listRuns(t.id)[0];
     const lastRun = last ? resolveRun(last, agents) : null;
     return [t.id, t.enabled ? 'on' : 'off', t.cron, next, lastRun ? `${lastRun.status} ${fmtTime(Date.parse(lastRun.startedAt))}` : '-'];
@@ -472,10 +508,7 @@ function cmdRuns(id, opts) {
   const runs = listRuns(id).slice(0, Number(opts.n ?? 10));
   if (runs.length === 0) return console.log(`no runs for ${id}`);
   const agents = runs.some(isActive) ? agentSessions() : null;
-  for (const r of runs.map((run) => resolveRun(run, agents))) {
-    const first = (r.summary ?? r.error ?? '').split('\n').find((l) => l.trim()) ?? '';
-    console.log(`${fmtTime(Date.parse(r.startedAt))}  ${(r.bgId ?? '-').padEnd(8)}  ${r.status.padEnd(9)}  ${first.slice(0, 100)}`);
-  }
+  for (const r of runs.map((run) => resolveRun(run, agents))) console.log(runLine(r));
 }
 
 function findRun(id, ref) {
@@ -600,16 +633,8 @@ function cmdUninstall() {
 }
 
 function cmdStatus() {
-  let loaded = false;
-  try {
-    execFileSync('launchctl', ['print', `gui/${process.getuid()}/${LABEL}`], { stdio: 'ignore' });
-    loaded = true;
-  } catch {
-    // Not loaded.
-  }
-  const lastTick = fs.existsSync(LAST_TICK_FILE) ? fs.readFileSync(LAST_TICK_FILE, 'utf8').trim() : 'never';
-  console.log(`scheduler: ${loaded ? 'loaded' : 'NOT loaded (run cct install)'}`);
-  console.log(`last tick: ${lastTick}`);
+  console.log(`scheduler: ${schedulerLoaded() ? 'loaded' : 'NOT loaded (run cct install)'}`);
+  console.log(`last tick: ${lastTickText()}`);
   console.log(`data:      ${CCT_HOME}`);
   const tasks = loadTasks();
   const agents = tasks.some((t) => listRuns(t.id).some(isActive)) ? agentSessions() : null;
@@ -619,6 +644,7 @@ function cmdStatus() {
 
 const HELP = `cct: local scheduled Claude Code tasks (claude --bg from launchd)
 
+  cct                              dashboard: tasks that are on, next run, last 3 runs
   cct install                      copy cct to ${CCT_HOME} and load the launchd tick
   cct uninstall                    unload the tick (tasks and runs stay)
   cct status                       is the tick loaded, last tick, running tasks
@@ -663,7 +689,8 @@ function main(argv) {
     case 'log': need(1); return cmdLog(rest[0], rest[1]);
     case 'open': need(1); return cmdOpen(rest[0], rest[1]);
     case 'import': return cmdImport();
-    case undefined: case 'help': case '--help': case '-h': return console.log(HELP);
+    case undefined: return cmdDashboard();
+    case 'help': case '--help': case '-h': return console.log(HELP);
     default: throw new Error(`unknown command "${cmd}" (see: cct help)`);
   }
 }
