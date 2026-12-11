@@ -196,8 +196,14 @@ function listRuns(id) {
     .sort()
     .reverse()
     .flatMap((runId) => {
-      const meta = readJson(metaFile(id, runId), null);
-      return meta ? [meta] : [];
+      try {
+        const meta = readJson(metaFile(id, runId), null);
+        return meta ? [meta] : [];
+      } catch (e) {
+        // One broken file must not stop the scheduler.
+        log(`skip run ${id}/${runId}: ${e.message}`);
+        return [];
+      }
     });
 }
 
@@ -244,7 +250,7 @@ const isActive = (meta) => !FINAL.has(meta.status);
 
 function readPrompt(file) {
   const text = fs.readFileSync(file, 'utf8');
-  return text.replace(/^---\n[\s\S]*?\n---\n/, '').trim();
+  return text.replace(/^﻿/, '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim();
 }
 
 function notify(title, message) {
@@ -391,10 +397,13 @@ function applyTaskOptions(task, opts, now) {
 }
 
 function cmdAdd(id, opts) {
-  if (!id || !/^[\w.-]+$/.test(id)) throw new Error('usage: cct add <id> --cron "<expr>" [options]');
+  if (!id || !/^[\w.-]+$/.test(id) || id === '.' || id === '..') throw new Error('usage: cct add <id> --cron "<expr>" [options]');
   if (!opts.cron) throw new Error('--cron is required');
   const now = Date.now();
   const promptFile = path.resolve(opts['prompt-file'] ?? path.join(PROMPTS_DIR, id, 'SKILL.md'));
+  // Check everything before writing the prompt file, so a bad option leaves no file behind.
+  if (loadTasks().some((t) => t.id === id)) throw new Error(`task "${id}" exists; use cct set`);
+  applyTaskOptions({}, { ...opts, 'prompt-file': undefined }, now);
   if (opts.prompt !== undefined) {
     if (fs.existsSync(promptFile)) throw new Error(`${promptFile} exists; edit it, or drop --prompt`);
     fs.mkdirSync(path.dirname(promptFile), { recursive: true });
@@ -411,6 +420,8 @@ function cmdAdd(id, opts) {
 }
 
 function cmdSet(id, opts) {
+  if (opts.prompt !== undefined) throw new Error('set cannot change the prompt; edit the prompt file');
+  if (opts.disabled) throw new Error(`use cct disable ${id}`);
   updateTasks((tasks) => applyTaskOptions(getTask(tasks, id), opts, Date.now()));
   console.log(`updated ${id}`);
 }
@@ -431,11 +442,14 @@ function cmdRemove(id) {
 }
 
 function cmdRun(id) {
-  const task = getTask(loadTasks(), id);
-  const agents = agentSessions();
-  const active = listRuns(id).map((r) => resolveRun(r, agents)).find(isActive);
-  if (active) throw new Error(`${id} is running (run ${active.runId}, claude attach ${active.bgId})`);
-  const run = startRun(task, null, Date.now());
+  // Under the tick's lock, so a tick and a manual run cannot both start this task.
+  const run = withLock(() => {
+    const task = getTask(loadTasks(), id);
+    const agents = agentSessions();
+    const active = listRuns(id).map((r) => resolveRun(r, agents)).find(isActive);
+    if (active) throw new Error(`${id} is running (run ${active.runId}, claude attach ${active.bgId})`);
+    return startRun(task, null, Date.now());
+  });
   if (run.status === 'failed') throw new Error(`could not start: ${run.error}`);
   console.log(`started ${id} as background session ${run.bgId}\nopen: claude attach ${run.bgId}   (or cct open ${id})`);
 }
@@ -607,7 +621,8 @@ function cmdLog(id, ref) {
 function cmdOpen(id, ref) {
   const run = findRun(id, ref);
   if (!run.bgId) throw new Error(`run ${run.runId} did not start: ${run.error}`);
-  const args = run.removedFromAgents && run.sessionId ? ['--resume', run.sessionId] : ['attach', run.bgId];
+  // A removed or gone session cannot be attached, but its conversation can be resumed.
+  const args = (run.removedFromAgents || run.status === 'gone') && run.sessionId ? ['--resume', run.sessionId] : ['attach', run.bgId];
   const result = spawnSync('claude', args, { cwd: run.cwd, stdio: 'inherit' });
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 0;
