@@ -442,19 +442,68 @@ function cmdRun(id) {
 
 const fmtTime = (ms) => (ms ? new Date(ms).toLocaleString('sv-SE').slice(0, 16) : '-');
 
+const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
+const paint = (code) => (s) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s);
+const [bold, gray, green, red, yellow] = [paint(1), paint(90), paint(32), paint(31), paint(33)];
+
+const pad2 = (n) => String(n).padStart(2, '0');
+const clock = (h, m) => `${h}:${pad2(m)}`;
+
+// Plain words for the common shapes ("daily at 9:00", "every 2h, 8:00–18:00 on weekdays"); other cron stays as is.
+export function describeCron(expr) {
+  let c;
+  try {
+    c = parseCron(expr);
+  } catch {
+    return expr;
+  }
+  const f = (ALIASES[expr.trim()] ?? expr).trim().split(/\s+/);
+  if (f[2] !== '*' || f[3] !== '*') return expr;
+  const weekdays = ['1-5', 'mon-fri'].includes(f[4].toLowerCase());
+  if (f[4] !== '*' && !weekdays) return expr;
+  const minutes = [...c.minute].sort((a, b) => a - b);
+  const hours = [...c.hour].sort((a, b) => a - b);
+  if (minutes.length !== 1) return expr;
+  const m = minutes[0];
+  if (hours.length === 1) return `${weekdays ? 'weekdays' : 'daily'} at ${clock(hours[0], m)}`;
+  const on = weekdays ? ' on weekdays' : '';
+  if (hours.length === 24) return `every hour at :${pad2(m)}${on}`;
+  const step = hours[1] - hours[0];
+  if (!hours.every((h, i) => i === 0 || h - hours[i - 1] === step)) return expr;
+  return `${step === 1 ? 'every hour' : `every ${step}h`}, ${clock(hours[0], m)}–${clock(hours.at(-1), m)}${on}`;
+}
+
+// "today 9:04", "tomorrow ~9:00", "yesterday 9:04", else "12 Dec 9:04".
+function fmtWhen(ms, now, approx = false) {
+  const d = new Date(ms);
+  const time = `${approx ? '~' : ''}${clock(d.getHours(), d.getMinutes())}`;
+  const days = Math.round((new Date(ms).setHours(0, 0, 0, 0) - new Date(now).setHours(0, 0, 0, 0)) / DAY);
+  if (days === 0) return `today ${time}`;
+  if (days === 1) return `tomorrow ${time}`;
+  if (days === -1) return `yesterday ${time}`;
+  return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} ${time}`;
+}
+
 function nextRunText(task, now) {
   try {
     const slot = nextSlot(parseCron(task.cron), now, 31 * DAY);
-    return slot ? `~${fmtTime(slot)}` : '-';
+    return slot ? fmtWhen(slot, now, true) : '-';
   } catch (e) {
     return `bad cron: ${e.message}`;
   }
 }
 
-function runLine(run) {
-  const text = run.summary ?? run.error ?? (isActive(run) && run.bgId ? `(claude attach ${run.bgId})` : '');
-  const first = text.split('\n').find((l) => l.trim()) ?? '';
-  return `${fmtTime(Date.parse(run.startedAt))}  ${(run.bgId ?? '-').padEnd(8)}  ${run.status.padEnd(9)}  ${first.slice(0, 100)}`;
+const MARKS = { completed: green('✓'), failed: red('✗'), gone: gray('?') };
+
+function runLine(run, taskId, now) {
+  const firstLine = (s) => (s ?? '').split('\n').find((l) => l.trim()) ?? '';
+  let text;
+  if (isActive(run)) text = `${run.status} · cct open ${taskId}`;
+  else if (run.status === 'completed') text = firstLine(run.summary) || 'completed';
+  else text = `${run.status}: ${firstLine(run.error ?? run.summary) || 'no details'}`;
+  if (text.length > 80) text = `${text.slice(0, 79)}…`;
+  const mark = MARKS[run.status] ?? yellow('●');
+  return `${mark} ${fmtWhen(Date.parse(run.startedAt), now).padEnd(15)}  ${text}  ${gray(run.bgId ?? '')}`.trimEnd();
 }
 
 function schedulerLoaded() {
@@ -466,25 +515,46 @@ function schedulerLoaded() {
   }
 }
 
-const lastTickText = () => (fs.existsSync(LAST_TICK_FILE) ? fmtTime(Date.parse(fs.readFileSync(LAST_TICK_FILE, 'utf8').trim())) : 'never');
+const lastTickMs = () => (fs.existsSync(LAST_TICK_FILE) ? Date.parse(fs.readFileSync(LAST_TICK_FILE, 'utf8').trim()) : null);
+const lastTickText = () => {
+  const ms = lastTickMs();
+  return ms ? fmtWhen(ms, Date.now()) : 'never';
+};
 
-// Plain `cct`: tasks that are on, with their next run and last 3 runs, on one screen.
+// Plain `cct`: every task with its schedule and next run, and the last run of the tasks that are on.
 function cmdDashboard() {
   const tasks = loadTasks();
   if (tasks.length === 0) return console.log(`no tasks (add one with cct add, or cct import)\n\n${HELP}`);
   const now = Date.now();
   const agents = tasks.some((t) => listRuns(t.id).some(isActive)) ? agentSessions() : null;
-  console.log(`cct · scheduler ${schedulerLoaded() ? 'loaded' : 'NOT loaded (run cct install)'} · last tick ${lastTickText()}\n`);
-  for (const task of tasks.filter((t) => t.enabled)) {
-    console.log(`${task.id}  ${task.cron}  next ${nextRunText(task, now)}`);
-    const runs = listRuns(task.id).slice(0, 3).map((r) => resolveRun(r, agents));
-    if (runs.length === 0) console.log('  no runs yet');
-    for (const run of runs) console.log(`  ${runLine(run)}`);
+
+  const tick = lastTickMs();
+  let state;
+  if (!schedulerLoaded()) state = red('scheduler NOT running (run cct install)');
+  else if (!tick || now - tick > 3 * MINUTE) state = yellow(`scheduler loaded, but last check ${tick ? fmtWhen(tick, now) : 'never'}`);
+  else state = `scheduler running ${gray(`(checked ${clock(new Date(tick).getHours(), new Date(tick).getMinutes())})`)}`;
+  console.log(`${bold('Scheduled tasks')} · ${state}\n`);
+
+  const on = tasks.filter((t) => t.enabled);
+  const off = tasks.filter((t) => !t.enabled);
+  const idWidth = Math.max(3, ...tasks.map((t) => t.id.length)) + 3;
+  const schedWidth = Math.max(8, ...tasks.map((t) => describeCron(t.cron).length)) + 3;
+
+  if (on.length > 0) {
+    console.log(bold(gray(`${'ON'.padEnd(idWidth)}${'SCHEDULE'.padEnd(schedWidth)}NEXT`)));
+    for (const task of on) {
+      console.log(`${task.id.padEnd(idWidth)}${describeCron(task.cron).padEnd(schedWidth)}${nextRunText(task, now)}`);
+      const last = listRuns(task.id)[0];
+      if (last) console.log(`    ${runLine(resolveRun(last, agents), task.id, now)}`);
+    }
     console.log('');
   }
-  const off = tasks.filter((t) => !t.enabled).map((t) => t.id);
-  if (off.length > 0) console.log(`off: ${off.join(', ')}\n`);
-  console.log('open a run: cct open <id> [run] · run now: cct run <id> · all runs: claude agents · help: cct help');
+  if (off.length > 0) {
+    console.log(bold(gray('OFF')));
+    for (const task of off) console.log(gray(`${task.id.padEnd(idWidth)}${describeCron(task.cron)}`));
+    console.log('');
+  }
+  console.log(gray(['cct run <id>     run now', 'cct open <id>    open the last run', 'cct help         all commands'].join('\n')));
 }
 
 function cmdList() {
@@ -508,7 +578,8 @@ function cmdRuns(id, opts) {
   const runs = listRuns(id).slice(0, Number(opts.n ?? 10));
   if (runs.length === 0) return console.log(`no runs for ${id}`);
   const agents = runs.some(isActive) ? agentSessions() : null;
-  for (const r of runs.map((run) => resolveRun(run, agents))) console.log(runLine(r));
+  const now = Date.now();
+  for (const r of runs.map((run) => resolveRun(run, agents))) console.log(runLine(r, id, now));
 }
 
 function findRun(id, ref) {
@@ -644,7 +715,7 @@ function cmdStatus() {
 
 const HELP = `cct: local scheduled Claude Code tasks (claude --bg from launchd)
 
-  cct                              dashboard: tasks that are on, next run, last 3 runs
+  cct                              dashboard: schedules, next run, last run
   cct install                      copy cct to ${CCT_HOME} and load the launchd tick
   cct uninstall                    unload the tick (tasks and runs stay)
   cct status                       is the tick loaded, last tick, running tasks
