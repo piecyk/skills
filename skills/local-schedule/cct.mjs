@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HOME = os.homedir();
@@ -490,6 +490,15 @@ function cmdLog(id, runId, opts) {
   else if (run.status === 'running') console.log('\n(still running; cct log --raw shows the stream)');
 }
 
+// Like clicking a run in Desktop's history: continue that run's session interactively.
+function cmdOpen(id, runId) {
+  const run = runId ? readJson(path.join(taskRunsDir(id), runId, 'meta.json'), null) : listRuns(id)[0];
+  if (!run) throw new Error(`no run ${runId ?? ''} for ${id}`);
+  const result = spawnSync('claude', ['--resume', run.sessionId], { cwd: run.cwd, stdio: 'inherit' });
+  if (result.error) throw result.error;
+  process.exitCode = result.status ?? 0;
+}
+
 function findDesktopTaskFiles(dir = DESKTOP_SESSIONS_DIR, depth = 0) {
   if (depth > 3 || !fs.existsSync(dir)) return [];
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
@@ -611,6 +620,7 @@ const HELP = `cct: local scheduled Claude Code tasks (claude -p from launchd)
   cct run <id>                     run now, detached
   cct runs <id> [--n 10]           run history
   cct log <id> [runId] [--raw]     result of a run (default: latest), resume command
+  cct open <id> [runId]            open the run's session (claude --resume) to continue it
   cct import                       copy Claude Desktop local tasks, all disabled
   cct tick                         one scheduler check (launchd runs this)
 
@@ -638,6 +648,7 @@ function main(argv) {
     case 'run': need(1); return cmdRun(rest[0]);
     case 'runs': need(1); return cmdRuns(rest[0], opts);
     case 'log': need(1); return cmdLog(rest[0], rest[1], opts);
+    case 'open': need(1); return cmdOpen(rest[0], rest[1]);
     case 'import': return cmdImport();
     case undefined: case 'help': case '--help': case '-h': return console.log(HELP);
     default: throw new Error(`unknown command "${cmd}" (see: cct help)`);

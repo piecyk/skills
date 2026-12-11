@@ -36,6 +36,7 @@ Before the first install, use the copy in this skill's folder.
 | `run <id>` | Run now, detached. |
 | `runs <id> [--n 10]` | Run history: status, time, cost, first line of the result. |
 | `log <id> [runId] [--raw]` | The result of a run (default: the latest), its stderr, and the `claude --resume` command. |
+| `open <id> [runId]` | Open the run's session with `claude --resume` in the task folder, like clicking a run in Desktop's history. The user runs it in their own terminal (it is interactive): give them the command. |
 | `import` | Copy the Claude Desktop local tasks. All come in disabled. |
 
 ## Rules
