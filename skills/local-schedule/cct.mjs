@@ -25,7 +25,7 @@ const LABEL = 'local.cct.scheduler';
 const PLIST = path.join(HOME, 'Library', 'LaunchAgents', `${LABEL}.plist`);
 const SELF = fileURLToPath(import.meta.url);
 // Keep in step with .claude-plugin/plugin.json (a test checks it).
-export const VERSION = '0.3.1';
+export const VERSION = '0.3.2';
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
@@ -243,6 +243,12 @@ function resolveRun(meta, agents) {
   if (session.state === 'done') return { ...meta, sessionId, status: 'completed', endedAt: new Date().toISOString(), ...jobSummary(meta.bgId) };
   if (['failed', 'error', 'stopped', 'killed'].includes(session.state)) {
     return { ...meta, sessionId, status: 'failed', endedAt: new Date().toISOString(), ...jobSummary(meta.bgId) };
+  }
+  // A session that stopped on an API error stays "blocked" and never retries; without this it
+  // would count as running forever and every later slot would be skipped.
+  if (session.state === 'blocked') {
+    const job = jobSummary(meta.bgId);
+    if (job.summary?.startsWith('API Error')) return { ...meta, sessionId, status: 'failed', endedAt: new Date().toISOString(), ...job };
   }
   // For example a session that waits for an answer: still open, so not final.
   return { ...meta, sessionId, status: session.state ?? session.status ?? 'unknown' };

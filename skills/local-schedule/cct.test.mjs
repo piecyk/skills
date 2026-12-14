@@ -105,11 +105,11 @@ if (a[0] === '--bg') {
 } else if (a[0] === 'agents') console.log(JSON.stringify([{ kind: 'interactive' }, ...all()]));
 else if (a[0] === 'rm') fs.rmSync(S + '/' + a[1] + '.json');
 else if (a[0] === 'attach' || a[0] === '--resume') fs.appendFileSync(dir + '/opened.log', a.join(' ') + '\\n');
-else if (a[0] === 'finish') for (const s of all()) if (s.state === 'working') {
-  save({ ...s, state: 'done' });
+else if (a[0] === 'finish' || a[0] === 'block') for (const s of all()) if (s.state === 'working') {
+  save({ ...s, state: a[0] === 'finish' ? 'done' : 'blocked' });
   const job = process.env.HOME + '/.claude/jobs/' + s.id;
   fs.mkdirSync(job, { recursive: true });
-  fs.writeFileSync(job + '/state.json', JSON.stringify({ detail: 'summary of ' + s.prompt }));
+  fs.writeFileSync(job + '/state.json', JSON.stringify({ detail: a[1] ?? 'summary of ' + s.prompt }));
 }
 `;
 
@@ -224,6 +224,26 @@ describe('cli', () => {
     }
     assert.equal(sb.runsOf('t').length, 7);
     assert.equal(sb.sessions().length, 5);
+  }));
+
+  test('a session blocked by an API error fails, so the next slot can run', withSandbox((sb) => {
+    sb.ok('add', 't', '--cron', '0 9 * * *', '--prompt', 'check', '--no-jitter');
+    sb.backdate();
+    sb.ok('tick');
+    sb.fakeClaude('block', 'API Error: 502 Upstream service error.');
+    sb.ok('tick');
+    assert.match(sb.ok('runs', 't'), /✗ today \d+:\d\d\s+failed: API Error: 502 Upstream service error\./);
+    sb.backdate();
+    sb.ok('tick');
+    assert.equal(sb.runsOf('t').length, 2);
+  }));
+
+  test('a session blocked on a question stays active', withSandbox((sb) => {
+    sb.ok('add', 't', '--cron', '0 9 * * *', '--prompt', 'check', '--no-jitter');
+    sb.ok('run', 't');
+    sb.fakeClaude('block', 'Waiting for permission to run git push');
+    assert.match(sb.ok('runs', 't'), /blocked · cct open t/);
+    sb.fails(/t is running/, 'run', 't');
   }));
 
   test('a run in an untrusted folder fails to start with the reason', withSandbox((sb) => {
