@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { parseCron, cronMatches, latestSlot, nextSlot, jitterMs, describeCron, VERSION } from './cct.mjs';
 
 const CCT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cct.mjs');
+const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const at = (s) => new Date(s).getTime();
 const matches = (expr, local) => cronMatches(parseCron(expr), new Date(local));
@@ -244,6 +245,34 @@ describe('cli', () => {
     sb.fakeClaude('block', 'Waiting for permission to run git push');
     assert.match(sb.ok('runs', 't'), /blocked · cct open t/);
     sb.fails(/t is running/, 'run', 't');
+  }));
+
+  test('a run stops blocking new runs 6 hours after its start, and still completes', withSandbox((sb) => {
+    sb.ok('add', 't', '--cron', '0 9 * * *', '--prompt', 'check', '--no-jitter');
+    sb.ok('run', 't');
+    const [runId] = sb.runsOf('t');
+    const startedAgo = (ms) => {
+      const m = JSON.parse(fs.readFileSync(sb.meta('t', runId), 'utf8'));
+      fs.writeFileSync(sb.meta('t', runId), JSON.stringify({ ...m, startedAt: new Date(Date.now() - ms).toISOString() }));
+    };
+    const status = () => JSON.parse(fs.readFileSync(sb.meta('t', runId), 'utf8')).status;
+    spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 1100)']); // run ids are per second
+
+    startedAgo(5.9 * HOUR);
+    sb.backdate();
+    sb.ok('tick');
+    sb.fails(/t is running/, 'run', 't');
+    assert.equal(sb.runsOf('t').length, 1);
+
+    startedAgo(6.1 * HOUR);
+    sb.backdate();
+    sb.ok('tick');
+    assert.equal(sb.runsOf('t').length, 2);
+    assert.equal(status(), 'running');
+
+    sb.fakeClaude('finish');
+    sb.ok('tick');
+    assert.equal(status(), 'completed');
   }));
 
   test('a run in an untrusted folder fails to start with the reason', withSandbox((sb) => {
