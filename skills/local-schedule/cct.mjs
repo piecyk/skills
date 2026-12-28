@@ -25,12 +25,13 @@ const LABEL = 'local.cct.scheduler';
 const PLIST = path.join(HOME, 'Library', 'LaunchAgents', `${LABEL}.plist`);
 const SELF = fileURLToPath(import.meta.url);
 // Keep in step with .claude-plugin/plugin.json (a test checks it).
-export const VERSION = '0.3.2';
+export const VERSION = '0.3.3';
 
 const MINUTE = 60_000;
 const DAY = 86_400_000;
 const LOOKBACK_MS = 7 * DAY;
 const MAX_JITTER_MS = 10 * MINUTE;
+const MAX_BLOCKING_MS = 6 * 60 * MINUTE;
 const STALE_LOCK_MS = 5 * MINUTE;
 const MODES = ['acceptEdits', 'auto', 'bypassPermissions', 'manual', 'dontAsk', 'plan'];
 
@@ -255,6 +256,9 @@ function resolveRun(meta, agents) {
 }
 
 const isActive = (meta) => !FINAL.has(meta.status);
+// A session can stay "working" for days when the Mac sleeps in the middle of a run, so an old run
+// no longer blocks new ones. It stays active until its session ends, so its result is still saved.
+const blocksNewRun = (meta, now) => isActive(meta) && now - Date.parse(meta.startedAt) < MAX_BLOCKING_MS;
 
 function readPrompt(file) {
   const text = fs.readFileSync(file, 'utf8');
@@ -352,7 +356,7 @@ function tick() {
       const needsAgents = due.length > 0 || tasks.some((t) => listRuns(t.id).some(isActive));
       if (!needsAgents) return;
       const agents = agentSessions();
-      const busy = new Set(tasks.filter((t) => refreshRuns(t, agents).some(isActive)).map((t) => t.id));
+      const busy = new Set(tasks.filter((t) => refreshRuns(t, agents).some((r) => blocksNewRun(r, now))).map((t) => t.id));
       for (const [task, slot] of due) {
         task.lastScheduledFor = slot;
         if (busy.has(task.id)) {
@@ -454,7 +458,7 @@ function cmdRun(id) {
   const run = withLock(() => {
     const task = getTask(loadTasks(), id);
     const agents = agentSessions();
-    const active = listRuns(id).map((r) => resolveRun(r, agents)).find(isActive);
+    const active = listRuns(id).map((r) => resolveRun(r, agents)).find((r) => blocksNewRun(r, Date.now()));
     if (active) throw new Error(`${id} is running (run ${active.runId}, claude attach ${active.bgId})`);
     return startRun(task, null, Date.now());
   });

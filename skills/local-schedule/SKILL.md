@@ -10,6 +10,7 @@ description: Schedule Claude Code tasks that run on this Mac from the CLI, like 
 - One launchd job runs `cct tick` every 60 seconds.
 - The tick checks the cron of each enabled task (5 fields, local time). A due task starts a background session (`claude --bg`) in the task's folder. The run shows in `claude agents` with the other sessions, under the name `<task name> <date time>`.
 - A missed slot (the Mac was asleep or off) gets one catch-up run. Slots older than 7 days are skipped.
+- A slot is skipped while the task's previous run is still active, but only for 6 hours after that run started. A session that got stuck, for example because the Mac slept, does not block the next day.
 - Each slot gets a stable random delay of up to 10 minutes, like Desktop's "~9:00".
 - When a run ends, a macOS notification shows its summary. `claude agents` keeps the last 5 runs of each task; older runs are removed from the list, and their conversations stay in `claude --resume`.
 
